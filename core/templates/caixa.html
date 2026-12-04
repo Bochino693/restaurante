@@ -1868,10 +1868,17 @@ function itensServidorEstaoCompletos(itensServidor, itensCarrinho) {
     return assinaturaItensImpressao(servidor) === assinaturaItensImpressao(local);
 }
 
+// A fila pode terminar a notinha depois (ex.: a impressora voltou): o aviso
+// só muda a tela de sucesso se ela ainda estiver mostrando este pedido.
+function pedidoNaTelaDeSucesso(id) {
+    const el = document.getElementById('resumoPedidoId');
+    return Boolean(el) && el.innerText.trim() === '#' + id;
+}
+
 function imprimirComStatus(pedido) {
     Impressora.imprimir(pedido, {
-        onOk: () => setSucessoStatusOk(),
-        onErro: erro => setSucessoStatusErro(erro?.message)
+        onOk: () => { if (pedidoNaTelaDeSucesso(pedido.id)) setSucessoStatusOk(); },
+        onErro: erro => { if (pedidoNaTelaDeSucesso(pedido.id)) setSucessoStatusErro(erro?.message); }
     });
 }
 
