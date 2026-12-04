@@ -345,12 +345,27 @@
 <div id="modalPrint" class="modal-pedido hidden">
     <div class="modal-caixa max-w-sm">
         <h2 class="text-xl font-black mb-2 text-gray-800">Reimprimir Pedido</h2>
-        <p class="text-sm text-gray-500 mb-5">Quantas cópias deseja imprimir?
+        <p class="text-sm text-gray-500 mb-4">Qual notinha deseja imprimir?
             <button type="button" onclick="Impressora.abrirConfiguracao()" class="ml-1 underline font-bold text-gray-600">Configurar impressora</button>
         </p>
 
-        <input type="number" id="qtdVias" min="1" value="1"
-            class="w-full border rounded-xl p-3 text-center font-bold mb-5">
+        <div class="via-opcoes" role="radiogroup" aria-label="Notinha a imprimir">
+            <label class="via-opcao">
+                <input type="radio" name="viaReimpressao" value="ambas">
+                <span class="via-nome text-gray-800">Balcão + cozinha</span>
+                <span class="via-qtd text-gray-500">2 notinhas</span>
+            </label>
+            <label class="via-opcao">
+                <input type="radio" name="viaReimpressao" value="balcao">
+                <span class="via-nome text-gray-800">Só balcão</span>
+                <span class="via-qtd text-gray-500">1 notinha</span>
+            </label>
+            <label class="via-opcao">
+                <input type="radio" name="viaReimpressao" value="cozinha">
+                <span class="via-nome text-gray-800">Só cozinha</span>
+                <span class="via-qtd text-gray-500">1 notinha</span>
+            </label>
+        </div>
 
         <div class="flex gap-2">
             <button type="button" onclick="fecharModalPrint()"
@@ -643,6 +658,16 @@ html.cf-escuro .pc-total small { color: #c4b5fd; }
 .modal-pedido.hidden { display: none !important; }
 .modal-caixa { width: 100%; background: white; border-radius: 2rem; padding: 2rem; box-shadow: 0 30px 80px rgba(0, 0, 0, .25); }
 .modal-pedido:not(.hidden) .modal-caixa { animation: pm-surgir .45s cubic-bezier(.2, 1.1, .3, 1); }
+.via-opcoes { display: grid; gap: 8px; margin-bottom: 20px; }
+.via-opcao {
+    display: flex; align-items: center; gap: 10px; padding: 12px 14px; cursor: pointer;
+    border: 2px solid #e5e7eb; border-radius: 14px; transition: border-color .15s, background .15s;
+}
+.via-opcao:hover { border-color: #fdba74; }
+.via-opcao input { width: 18px; height: 18px; accent-color: #f97316; flex: none; }
+.via-opcao .via-nome { flex: 1; font-weight: 900; font-size: 14px; }
+.via-opcao .via-qtd { font-size: 12px; font-weight: 700; }
+.via-opcao:has(input:checked) { border-color: #f97316; background: rgba(249, 115, 22, .08); }
 @keyframes pm-surgir { from { opacity: 0; transform: translateY(22px) scale(.95); } }
 
 /* ======================================================================
@@ -928,8 +953,11 @@ html.cf-escuro .pm-conta-final strong { color: #4ade80; }
     window.abrirModalImpressao = function (pedidoId) {
         pedidoSelecionado = pedidoId;
 
-        const qtd = byId("qtdVias");
-        if (qtd) qtd.value = "1";
+        // Começa marcada a escolha da configuração da impressora.
+        const padrao = window.Impressora ? Impressora.config().vias : "ambas";
+        document.querySelectorAll('input[name="viaReimpressao"]').forEach(function (opcao) {
+            opcao.checked = opcao.value === padrao;
+        });
 
         abrir(byId("modalPrint"));
     };
@@ -945,15 +973,19 @@ html.cf-escuro .pm-conta-final strong { color: #4ade80; }
             return;
         }
 
-        const qtdInput = byId("qtdVias");
-        const qtd = Math.max(1, Math.min(5, parseInt(qtdInput && qtdInput.value ? qtdInput.value : "1", 10) || 1));
+        const marcada = document.querySelector('input[name="viaReimpressao"]:checked');
+        const vias = marcada ? marcada.value : "ambas";
+        const saiu = {
+            ambas: "As notinhas do balcão e da cozinha saíram",
+            balcao: "A notinha do balcão saiu",
+            cozinha: "A notinha da cozinha saiu"
+        }[vias] || "A notinha saiu";
         const btn = byId("btnImprimirVias");
         if (btn) {
             btn.disabled = true;
             btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Imprimindo...';
         }
 
-        let pedido = null;
         try {
             const response = await fetch("/pedido/" + pedidoSelecionado + "/reimprimir/", {
                 method: "POST",
@@ -962,32 +994,33 @@ html.cf-escuro .pm-conta-final strong { color: #4ade80; }
                     "X-Requested-With": "XMLHttpRequest"
                 }
             });
-            pedido = await response.json();
+            const pedido = await response.json();
             if (!response.ok) {
                 throw new Error(pedido.mensagem || pedido.message || "Erro ao buscar pedido.");
             }
 
-            for (let i = 0; i < qtd; i++) {
-                await Impressora.imprimirAgora(pedido);
-            }
-            // Saiu no papel: o selo "NÃO IMPRESSO" some do pedido.
-            fetch("/api/confirmar-impressao/" + pedido.id + "/", {
-                method: "POST",
-                headers: { "X-CSRFToken": getCookie("csrftoken"), "X-Requested-With": "XMLHttpRequest" }
-            }).catch(function () {});
+            // Vai pela fila, como no Caixa: uma aba imprime por vez, cada via
+            // sai uma vez só e, se a impressora não responder, a notinha
+            // espera na fila e sai sozinha quando ela voltar. Se o pedido já
+            // estiver na fila, não entra de novo (sai só o que falta).
+            // Ao sair, o selo "NÃO IMPRESSO" some do pedido (confirmar).
+            Impressora.validar(pedido);   // sem número ou sem itens: avisa já, sem ir para a fila
+            Impressora.imprimir(pedido, {
+                vias: vias,
+                confirmar: true,
+                onOk: function () {
+                    mostrarAviso(saiu + " (pedido #" + pedido.id + ").", false);
+                },
+                onErro: function (erro) {
+                    mostrarAviso("A impressora não respondeu (" + ((erro && erro.message) || "erro") + "). " +
+                        "A notinha do pedido #" + pedido.id + " ficou na fila e sai sozinha quando ela voltar.", true);
+                }
+            });
             fecharModalPrint();
-            mostrarAviso("Notinha" + (qtd > 1 ? "s" : "") + " do pedido #" + pedido.id + " impressa" + (qtd > 1 ? "s" : "") + ".", false);
+            mostrarAviso("Enviando o pedido #" + pedido.id + " para a impressora...", false);
         } catch (error) {
             console.error(error);
-            if (pedido && pedido.itens && pedido.itens.length) {
-                // A impressora não respondeu: a notinha fica na fila e sai
-                // sozinha quando ela voltar.
-                Impressora.imprimir(pedido, { confirmar: true });
-                fecharModalPrint();
-                mostrarAviso("A impressora não respondeu (" + (error.message || "erro") + "). A notinha ficou na fila e sai sozinha quando ela voltar.", true);
-            } else {
-                alert(error.message || "Erro ao imprimir.");
-            }
+            alert(error.message || "Erro ao imprimir.");
         } finally {
             if (btn) {
                 btn.disabled = false;

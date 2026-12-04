@@ -14,6 +14,18 @@
      58 mm = 32 colunas) ficam salvos; sem escolha, procura a térmica.
    • LAYOUT: o da versão eb7bb7f (VIA BALCAO / VIA COZINHA em letra
      grande, 32 colunas), com o telefone do cliente na via do balcão.
+
+   O que impede a mesma notinha de sair duas vezes:
+   • UMA ABA POR VEZ: a fila é a mesma para todas as abas (Caixa, Pedidos,
+     duas janelas do Caixa...). Só a aba que pega a trava do navegador
+     imprime; as outras esperam. Antes cada aba imprimia a fila inteira.
+   • CADA VIA É ANOTADA: a via que saiu fica marcada na hora. Se a da
+     cozinha falhar, a nova tentativa manda só a cozinha (antes saía o
+     balcão de novo a cada tentativa).
+   • PEDIDO QUE JÁ ESTÁ NA FILA NÃO ENTRA DE NOVO: "Reimprimir" durante uma
+     tentativa só manda o que falta, em vez de imprimir tudo outra vez.
+   • SEM REPETIÇÃO ÀS CEGAS: se o QZ já recebeu a notinha e deu erro, não
+     manda de novo na mesma hora (ela pode ter saído no papel).
    ========================================================================= */
 (function () {
     "use strict";
@@ -22,12 +34,19 @@
 
     const QZ_URL = "https://cdn.jsdelivr.net/npm/qz-tray@2.2.4/qz-tray.js";
     const CHAVE_CONFIG = "cf_impressora_config";
-    const CHAVE_FILA = "cf_fila_impressao";
+    const CHAVE_FILA_ANTIGA = "cf_fila_impressao";     // formato antigo: uma lista só
+    const PREFIXO_JOB = "cf_fila_impressao:";           // agora: uma chave por pedido na fila
+    const CHAVE_TRAVA = "cf_fila_trava";                // trava reserva (navegador sem Web Locks)
+    const NOME_TRAVA = "cf-impressao-fila";
     const CHAVE_ULTIMO = "pdv_ultimo_pedido_impressao";
     const PREFERIDAS = ["MP-4200", "BEMATECH", "ELGIN", "EPSON", "DARUMA", "POS", "THERMAL", "TERMICA"];
     const TENTATIVAS = 3;
     const INTERVALO_VIAS_MS = 700;
     const REPROCESSAR_MS = 15000;
+    const OUTRA_ABA_MS = 3000;                          // outra aba imprimindo: confere de novo
+    const TRAVA_VALIDADE_MS = 60000;                    // trava reserva de aba fechada expira
+    const ID_ABA = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const TODAS_AS_VIAS = ["balcao", "cozinha"];
 
     const ESC = {
         INIT: "\x1B\x40",
@@ -81,6 +100,11 @@
     function salvarConfig(novo) {
         gravarJSON(CHAVE_CONFIG, { ...config(), ...novo });
         impressoraCache = null;
+    }
+
+    /** "ambas" (ou vazio) → ["balcao", "cozinha"]; "balcao" → ["balcao"]... */
+    function listaDeVias(escolha) {
+        return escolha === "balcao" || escolha === "cozinha" ? [escolha] : TODAS_AS_VIAS.slice();
     }
 
     const esperar = ms => new Promise(r => setTimeout(r, ms));
@@ -534,18 +558,33 @@
         return impressoraCache;
     }
 
+    /* Erros que garantem que a notinha NÃO foi aceita pelo QZ (sem conexão,
+       impressora inexistente, site bloqueado): tentar de novo na hora não
+       corre o risco de imprimir duas vezes. */
+    function naoChegouAoQZ(erro) {
+        const texto = String((erro && erro.message) || erro || "");
+        return /not (yet )?(been )?established|not connected|unable to establish|no connection|printer.*(not|could not).*found|cannot find printer|no printer|block|denied|reject/i.test(texto);
+    }
+
     async function imprimirTexto(texto) {
         let ultimoErro = null;
         for (let tentativa = 1; tentativa <= TENTATIVAS; tentativa++) {
+            let entregue = false;
             try {
                 await conectar();
                 const nome = await escolherImpressora(tentativa > 1);
                 const cfg = qz.configs.create(nome, { encoding: "CP850", copies: 1, jobName: "Cantinho Familia" });
+                entregue = true;
                 await qz.print(cfg, [{ type: "raw", format: "plain", data: texto }]);
                 return nome;
             } catch (erro) {
                 ultimoErro = erro;
                 impressoraCache = null;
+                // O QZ já recebeu a notinha e o erro não diz que ela foi
+                // recusada (ex.: a conexão caiu no meio): ela pode ter saído
+                // no papel. Repetir aqui imprimiria a mesma via de novo; a
+                // fila tenta outra vez mais tarde.
+                if (entregue && !naoChegouAoQZ(erro)) break;
                 if (tentativa < TENTATIVAS) {
                     try {
                         if (window.qz && qz.websocket.isActive()) await qz.websocket.disconnect();
@@ -557,15 +596,17 @@
         throw await explicar(ultimoErro || new Error("Falha ao imprimir."), false);
     }
 
+    function imprimirVia(pedido, via) {
+        return imprimirTexto(via === "balcao" ? gerarBalcao(pedido) : gerarCozinha(pedido));
+    }
+
+    /** Imprime direto, sem fila e sem trava. As telas usam imprimir(). */
     async function imprimirAgora(pedido, vias) {
         const p = validar(pedido);
-        const escolha = vias || config().vias;
-        const textos = [];
-        if (escolha !== "cozinha") textos.push(gerarBalcao(p));
-        if (escolha !== "balcao") textos.push(gerarCozinha(p));
-        for (let i = 0; i < textos.length; i++) {
-            await imprimirTexto(textos[i]);
-            if (i < textos.length - 1) await esperar(INTERVALO_VIAS_MS);
+        const lista = listaDeVias(vias || config().vias);
+        for (let i = 0; i < lista.length; i++) {
+            if (i > 0) await esperar(INTERVALO_VIAS_MS);
+            await imprimirVia(p, lista[i]);
         }
     }
 
@@ -588,13 +629,156 @@
         }
     }
 
-    /* ---------------------------------------------------------- a fila */
-    function fila() { return lerJSON(CHAVE_FILA, []); }
-    function gravarFila(f) { gravarJSON(CHAVE_FILA, f); }
+    /* ---------------------------------------------------------- a fila
+       Cada pedido na fila é uma chave própria no localStorage
+       ("cf_fila_impressao:<chave>"). Assim, uma aba pondo um pedido na fila
+       nunca apaga, sem querer, o que outra aba acabou de gravar (com uma
+       lista só, as duas liam, mexiam e gravavam a lista inteira).
+
+       Um pedido na fila: { chave, criado, pedido, viasLista: ["balcao",
+       "cozinha"], feitas: ["balcao"], confirmar, tentativas }. */
+    function fila() {
+        const jobs = [];
+        try {
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (!k || !k.startsWith(PREFIXO_JOB)) continue;
+                const job = lerJSON(k, null);
+                if (job && job.chave && job.pedido) jobs.push(job);
+            }
+        } catch (_) { /* armazenamento bloqueado */ }
+        return jobs.sort((a, b) => (a.criado || 0) - (b.criado || 0) || String(a.chave).localeCompare(String(b.chave)));
+    }
+
+    const lerJob = chave => lerJSON(PREFIXO_JOB + chave, null);
+    const gravarJob = job => gravarJSON(PREFIXO_JOB + job.chave, job);
+
+    function removerJob(chave) {
+        try { localStorage.removeItem(PREFIXO_JOB + chave); } catch (_) { /* bloqueado */ }
+    }
+
+    function viasDoJob(job) {
+        // Pedidos gravados pela versão anterior não têm viasLista.
+        return Array.isArray(job.viasLista) && job.viasLista.length
+            ? job.viasLista
+            : listaDeVias(job.vias || config().vias);
+    }
+
+    function marcarViaFeita(chave, via) {
+        const job = lerJob(chave);
+        if (!job) return;
+        job.feitas = [...new Set([...(job.feitas || []), via])];
+        gravarJob(job);
+    }
+
+    // A fila antiga (uma lista só) passa para o formato novo, sem perder nada.
+    function migrarFilaAntiga() {
+        const antiga = lerJSON(CHAVE_FILA_ANTIGA, null);
+        if (!Array.isArray(antiga)) return;
+        antiga.forEach((job, i) => {
+            if (!job || !job.pedido) return;
+            const chave = job.chave || `${job.pedido.id}-${Date.now()}-${i}`;
+            if (lerJob(chave)) return;
+            gravarJob({ ...job, chave, criado: job.criado || Date.now() + i, feitas: job.feitas || [] });
+        });
+        try { localStorage.removeItem(CHAVE_FILA_ANTIGA); } catch (_) { /* bloqueado */ }
+    }
+
+    /* ------------------------------------------- trava entre as abas
+       Só uma aba do navegador imprime a fila de cada vez. Com o Web Locks
+       (Chrome, Edge, Firefox), a trava some sozinha quando a aba fecha. */
+    async function comTrava(fn) {
+        let travas = null;
+        try { travas = navigator.locks && typeof navigator.locks.request === "function" ? navigator.locks : null; } catch (_) { /* ok */ }
+        if (!travas) return comTravaReserva(fn);
+        let rodou = false;
+        try {
+            return await travas.request(NOME_TRAVA, { ifAvailable: true }, trava => {
+                if (!trava) return false;          // outra aba está imprimindo
+                rodou = true;
+                return fn();
+            });
+        } catch (erro) {
+            if (rodou) throw erro;
+            return comTravaReserva(fn);            // Web Locks indisponível nesta página
+        }
+    }
+
+    /* Reserva para navegador sem Web Locks: trava com prazo no localStorage,
+       renovada enquanto imprime (se a aba fechar, vence sozinha). */
+    async function comTravaReserva(fn) {
+        const atual = lerJSON(CHAVE_TRAVA, null);
+        if (atual && atual.dono !== ID_ABA && atual.ate > Date.now()) return false;
+        const renovar = () => gravarJSON(CHAVE_TRAVA, { dono: ID_ABA, ate: Date.now() + TRAVA_VALIDADE_MS });
+        renovar();
+        const timer = setInterval(renovar, TRAVA_VALIDADE_MS / 6);
+        try {
+            return await fn();
+        } finally {
+            clearInterval(timer);
+            soltarTravaReserva();
+        }
+    }
+
+    function soltarTravaReserva() {
+        const atual = lerJSON(CHAVE_TRAVA, null);
+        if (atual && atual.dono === ID_ABA) {
+            try { localStorage.removeItem(CHAVE_TRAVA); } catch (_) { /* ok */ }
+        }
+    }
+
+    /* ---------------------------------- avisos para quem pediu a notinha
+       Quem pediu pode estar em outra aba (a que imprimiu foi outra): o
+       resultado também vai pelo BroadcastChannel. O erro é avisado uma vez
+       só; o "ok" chega quando a notinha finalmente sai. */
+    const callbacks = new Map();   // chave → [{ onOk, onErro, avisouErro }]
+    let canal = null;
+    try { canal = new BroadcastChannel("cf-impressao"); } catch (_) { /* navegador antigo */ }
+
+    function guardarCallbacks(chave, opcoes) {
+        if (!opcoes.onOk && !opcoes.onErro) return;
+        if (!callbacks.has(chave)) callbacks.set(chave, []);
+        callbacks.get(chave).push({ onOk: opcoes.onOk, onErro: opcoes.onErro, avisouErro: false });
+    }
+
+    function entregarResultado(chave, erro) {
+        const lista = callbacks.get(chave);
+        if (!lista) return;
+        if (!erro) callbacks.delete(chave);
+        lista.forEach(cb => {
+            try {
+                if (!erro) cb.onOk && cb.onOk();
+                else if (!cb.avisouErro) { cb.avisouErro = true; cb.onErro && cb.onErro(erro); }
+            } catch (_) { /* um aviso com problema não derruba a fila */ }
+        });
+    }
+
+    function resultado(chave, erro) {
+        entregarResultado(chave, erro);
+        try { canal && canal.postMessage({ tipo: "resultado", chave, erro: erro ? erro.message : "" }); } catch (_) { /* ok */ }
+    }
+
+    function avisarFila(estado, detalhe, restantes) {
+        avisar(estado, detalhe, restantes);
+        try { canal && canal.postMessage({ tipo: "estado", estado, detalhe, restantes }); } catch (_) { /* ok */ }
+    }
+
+    if (canal) {
+        canal.onmessage = e => {
+            const m = e.data || {};
+            if (m.tipo === "resultado" && m.chave) entregarResultado(m.chave, m.erro ? new Error(m.erro) : null);
+            if (m.tipo === "estado") avisar(m.estado, m.detalhe, m.restantes);
+        };
+    }
 
     /**
-     * Enfileira e imprime. `opcoes`: { vias, confirmar (padrão true),
+     * Põe na fila e imprime. `opcoes`: { vias ("ambas" | "balcao" |
+     * "cozinha"; padrão: a da configuração), confirmar (padrão true),
      * onOk(), onErro(erro) }. O pedido fica guardado até sair na impressora.
+     *
+     * Se este pedido já está na fila (esperando a impressora ou saindo agora),
+     * ele NÃO entra de novo: quem pediu passa a acompanhar o que já está lá,
+     * e só as vias que faltam são impressas.
      */
     function imprimir(pedido, opcoes = {}) {
         let p;
@@ -606,58 +790,102 @@
             return false;
         }
         try { sessionStorage.setItem(CHAVE_ULTIMO, JSON.stringify(p)); } catch (_) { /* ok */ }
-        const f = fila().filter(j => j.pedido.id !== p.id || j.vias !== (opcoes.vias || null));
-        const job = { chave: `${p.id}-${Date.now()}`, pedido: p, vias: opcoes.vias || null,
-                      confirmar: opcoes.confirmar !== false, tentativas: 0 };
-        f.push(job);
-        gravarFila(f);
-        callbacks.set(job.chave, opcoes);
+
+        const pedidas = listaDeVias(opcoes.vias || config().vias);
+        const naFila = fila().filter(j => String(j.pedido.id) === String(p.id));
+        const jaNaFila = new Set(naFila.flatMap(viasDoJob));
+        const faltam = pedidas.filter(v => !jaNaFila.has(v));
+
+        if (!faltam.length) {
+            const existente = naFila.filter(j => viasDoJob(j).some(v => pedidas.includes(v))).pop();
+            guardarCallbacks(existente.chave, opcoes);
+            processar();
+            return true;
+        }
+
+        const job = {
+            chave: `${p.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            criado: Date.now(),
+            pedido: p,
+            viasLista: faltam,
+            feitas: [],
+            confirmar: opcoes.confirmar !== false,
+            tentativas: 0
+        };
+        gravarJob(job);
+        guardarCallbacks(job.chave, opcoes);
         processar();
         return true;
     }
 
-    const callbacks = new Map();
-
-    async function processar() {
-        if (imprimindo) return;
-        let f = fila();
-        if (!f.length) return;
-        imprimindo = true;
-        avisar("imprimindo", f.length);
-        let erroFinal = null;
-        try {
-            while (f.length) {
-                const job = f[0];
-                const cb = callbacks.get(job.chave) || {};
-                try {
-                    await imprimirAgora(job.pedido, job.vias);
-                    f = fila().filter(j => j.chave !== job.chave);
-                    gravarFila(f);
-                    callbacks.delete(job.chave);
-                    if (job.confirmar) confirmarNoServidor(job.pedido.id);
-                    cb.onOk && cb.onOk();
-                } catch (erro) {
-                    erroFinal = erro;
-                    job.tentativas = (job.tentativas || 0) + 1;
-                    const atual = fila();
-                    const idx = atual.findIndex(j => j.chave === job.chave);
-                    if (idx >= 0) { atual[idx].tentativas = job.tentativas; gravarFila(atual); }
-                    cb.onErro && cb.onErro(erro);
-                    callbacks.delete(job.chave);
-                    break;   // a impressora não está respondendo: tenta a fila de novo depois
-                }
-            }
-        } finally {
-            imprimindo = false;
-            const restantes = fila().length;
-            if (erroFinal) avisar("erro", erroFinal.message, restantes);
-            else avisar(restantes ? "imprimindo" : "ok", restantes);
+    /* Imprime as vias que ainda não saíram, marcando cada uma assim que sai. */
+    async function imprimirJob(chave) {
+        let imprimiuAlguma = false;
+        const inicial = lerJob(chave);
+        if (!inicial) return;
+        for (const via of viasDoJob(inicial)) {
+            const atual = lerJob(chave);
+            if (!atual) return;
+            if ((atual.feitas || []).includes(via)) continue;   // já saiu numa tentativa anterior
+            if (imprimiuAlguma) await esperar(INTERVALO_VIAS_MS);
+            await imprimirVia(atual.pedido, via);
+            marcarViaFeita(chave, via);
+            imprimiuAlguma = true;
         }
     }
+
+    async function rodarFila() {
+        avisarFila("imprimindo", fila().length);
+        const vistos = new Set();
+        let erroFinal = null;
+        for (let job = fila()[0]; job && !vistos.has(job.chave); job = fila().find(j => !vistos.has(j.chave))) {
+            vistos.add(job.chave);
+            try {
+                await imprimirJob(job.chave);
+                removerJob(job.chave);
+                if (job.confirmar) confirmarNoServidor(job.pedido.id);
+                resultado(job.chave, null);
+            } catch (erro) {
+                erroFinal = erro;
+                const atual = lerJob(job.chave);
+                if (atual) {
+                    atual.tentativas = (atual.tentativas || 0) + 1;
+                    gravarJob(atual);
+                }
+                resultado(job.chave, erro);
+                break;   // a impressora não está respondendo: tenta a fila de novo depois
+            }
+        }
+        const restantes = fila().length;
+        if (erroFinal) avisarFila("erro", erroFinal.message, restantes);
+        else avisarFila(restantes ? "imprimindo" : "ok", restantes);
+        return true;
+    }
+
+    let conferirDepois = null;
+
+    function processar() {
+        if (imprimindo || !fila().length) return Promise.resolve();
+        imprimindo = true;
+        return comTrava(rodarFila)
+            .then(rodou => {
+                if (rodou !== false) return;
+                // Outra aba está imprimindo: ela também pega os pedidos desta.
+                // Confere de novo daqui a pouco, caso ela já estivesse no fim.
+                avisar("imprimindo", fila().length);
+                clearTimeout(conferirDepois);
+                conferirDepois = setTimeout(() => { if (fila().length) processar(); }, OUTRA_ABA_MS);
+            })
+            .catch(erro => console.warn("Fila de impressão:", erro && erro.message ? erro.message : erro))
+            .finally(() => { imprimindo = false; });
+    }
+
+    migrarFilaAntiga();
 
     // Quem ficou na fila (QZ fechado, sem papel...) tenta de novo sozinho.
     setInterval(() => { if (fila().length) processar(); }, REPROCESSAR_MS);
     window.addEventListener("online", () => processar());
+    window.addEventListener("pagehide", soltarTravaReserva);
     document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible" && fila().length) processar();
     });
